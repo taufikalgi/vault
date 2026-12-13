@@ -1,10 +1,18 @@
 services:
   vaultwarden:
-    image: vaultwarden/server:latest
+    image: vaultwarden/server:1.37.5
     container_name: vaultwarden
+    user: "1000:1000"
     restart: unless-stopped
     env_file: .env
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "127.0.0.1:${VAULTWARDEN_PORT}:80"
+      - "127.0.0.1:${VAULTWARDEN_PORT:-8080}:80"
     volumes:
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
