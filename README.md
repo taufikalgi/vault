@@ -1,40 +1,46 @@
-# Vaultwarden on a VPS behind Cloudflare
+# Vaultwarden on a VPS behind Cloudflare orange
 
-This repo runs Vaultwarden 1.37.5 on a single VPS behind Cloudflare. The recommended path is Cloudflare Tunnel with `cloudflared` on the host and Vaultwarden bound to `127.0.0.1:8080`. The repo also documents the proxied-DNS and DNS-only alternatives.
+This repo runs Vaultwarden 1.37.5 on a single VPS behind Cloudflare's proxied DNS (orange cloud). nginx terminates TLS on the origin with a Cloudflare Origin CA certificate, and Vaultwarden listens on `127.0.0.1:8222`. Users are invite-only. The admin invites every account, including the first one, from the admin page. SMTP is required for those invites.
 
 ## How to use this runbook
 
-Unless a step says otherwise, run terminal commands on the VPS as the `deploy` user. Commands prefixed with `sudo` run on the VPS. Cloudflare dashboard steps run in a browser on your laptop. "Laptop" means your local machine. Replace `VPS_IP` with the server address and `vault.example.com` with your domain.
+Run terminal commands on the VPS as the `kertia` user, which is UID 1000. If your sudo user has a different name or UID, replace both. Commands prefixed with `sudo` run on the VPS. Cloudflare dashboard steps run in your browser. Replace `VPS_IP` with the server address and `vault.example.com` with your hostname. The examples use port 8222 because 8080 is often taken. If you change it, change `VAULTWARDEN_PORT` and `proxy_pass` in `vaultwarden.conf` together.
 
 ## Topology choices
 
-| Path | Inbound ports | Origin certificate | Upload cap | Notes |
+| Path | Inbound | Origin certificate | Upload cap | Notes |
 | --- | --- | --- | --- | --- |
-| Cloudflare Tunnel | none, outbound 7844 | none | 100 MB on Free and Pro | recommended |
-| Proxied DNS + Origin CA | 443 restricted to Cloudflare IPs | Origin CA | 100 MB on Free and Pro | alternative |
-| DNS-only + Let's Encrypt | 80 and 443 public | Let's Encrypt | Vaultwarden 525 MB | large uploads |
+| Orange cloud + Origin CA | 443 | Origin CA | 100 MB on Free and Pro | This repo. nginx proxies to loopback. |
+| Cloudflare Tunnel | none, outbound 7844 | none | 100 MB | Alternative when 443 cannot be opened. |
+| DNS-only + Let's Encrypt | 80 and 443 public | Let's Encrypt | 525 MB | Large uploads. The origin IP is public. |
 
-The 100 MB Cloudflare request limit applies to Tunnel too. A tunnel is proxied traffic, so it does not lift the cap.
+The 100 MB Cloudflare request limit applies to proxied traffic, including Tunnel. Vaultwarden itself accepts 525 MB, but orange cannot carry a request that large. The nginx vhost in this repo sets `client_max_body_size 100M`.
 
-Cloudflare Access must not cover the whole hostname. Mobile and desktop clients cannot complete an interactive identity-provider login. You can cover `/admin*` only.
+## User model
 
-`IP_HEADER=CF-Connecting-IP` is for the direct Tunnel path. If nginx sits in front, remove it from `.env` and let nginx set `X-Real-IP` from `CF-Connecting-IP`.
+- `SIGNUPS_ALLOWED=false` always. Do not open signups, not even for the first account.
+- The admin logs into `/admin` with the plaintext admin passphrase. The passphrase is hashed into `ADMIN_TOKEN` in `.env`.
+- The admin invites every user from **Users > Invite User**. The invited user sets their own master password. The server never sees it.
+- `INVITATIONS_ALLOWED=true` enables organization invitations. The admin's global user invite works regardless, but shared organizations need it.
+- SMTP is required. Without it, the admin invite is saved but no email is sent.
 
 ## Repository layout
 
-- `docker-compose.yml` runs Vaultwarden and binds it to loopback.
+- `docker-compose.yml` runs Vaultwarden on loopback as UID 1000.
 - `.env.example` is the configuration contract.
+- `vaultwarden.conf` is the orange-cloud nginx vhost, including the per-server Cloudflare IP allowlist.
 - `backup.sh` snapshots SQLite and pushes restic.
 - `.gitignore` keeps `.env` and `data/` out of Git.
 
-`vaultwarden.conf` is removed. The nginx alternative lives in this README.
-
 ## Prerequisites
 
-- A domain on Cloudflare with active nameservers.
+- A domain on Cloudflare with an orange A record pointing to the VPS.
 - Ubuntu 24.04 LTS or 26.04 LTS on the VPS.
-- SSH key access and sudo.
-- A restic backup host or storage. The script defaults to SFTP.
+- A sudo user. The examples use `kertia`, UID 1000.
+- SSH key access.
+- Docker Engine and the Compose plugin.
+- An SMTP account for invites and email 2FA.
+- A restic backup host or storage.
 
 ## 1. Prepare the VPS
 
@@ -44,15 +50,15 @@ Open an SSH session to the VPS as root or as a sudo-capable user.
 ssh root@VPS_IP
 ```
 
-1. Create a non-root user and copy your SSH key.
+1. Create the sudo user if it does not exist, and copy your SSH key. If you already use `kertia`, skip the user creation.
 
 ```bash
-sudo adduser deploy
-sudo usermod -aG sudo deploy
-sudo install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
-sudo cp /root/.ssh/authorized_keys /home/deploy/.ssh/authorized_keys
-sudo chown deploy:deploy /home/deploy/.ssh/authorized_keys
-sudo chmod 600 /home/deploy/.ssh/authorized_keys
+sudo adduser kertia
+sudo usermod -aG sudo kertia
+sudo install -d -m 700 -o kertia -g kertia /home/kertia/.ssh
+sudo cp /root/.ssh/authorized_keys /home/kertia/.ssh/authorized_keys
+sudo chown kertia:kertia /home/kertia/.ssh/authorized_keys
+sudo chmod 600 /home/kertia/.ssh/authorized_keys
 ```
 
 2. Disable password authentication with a drop-in. Keep the current session open until key login works.
@@ -71,16 +77,20 @@ sudo apt full-upgrade -y
 sudo apt install -y ufw unattended-upgrades
 ```
 
-4. Set the firewall to deny incoming by default, allow outgoing, and allow OpenSSH.
+4. Set the firewall to deny incoming by default, allow outgoing, and allow SSH, HTTP, and HTTPS. Do not open 8222. The app binds to loopback.
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
 sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
 sudo ufw enable
 ```
 
-Do not allow 80 or 443 for the Tunnel path. Cloudflare Tunnel uses outbound 7844, which the default outgoing policy already permits.
+Remove any old rule for the app port. Run `sudo ufw status numbered` and delete the 8080 or 8222 rules if they exist.
+
+The vhost allows only Cloudflare IPs for the vault host. On a shared nginx, keep UFW 443 open for the other sites. On a dedicated VPS, you can also restrict 443 to Cloudflare IPs at UFW.
 
 ## 2. Install Docker
 
@@ -115,156 +125,176 @@ sudo systemctl enable --now docker
 sudo docker run hello-world
 ```
 
-Add the deploy user to the `docker` group, then start a new login session so the group applies.
+Add the sudo user to the `docker` group, then start a new login session so the group applies.
 
 ```bash
-sudo usermod -aG docker deploy
+sudo usermod -aG docker kertia
 ```
 
 The `docker` group is root-equivalent. Only add users you trust.
 
-## 3. Deploy Vaultwarden
+## 3. Fetch and configure Vaultwarden
 
-1. Create the app directory and give it to the deploy user.
-
-```bash
-sudo mkdir -p /opt/vaultwarden
-sudo chown deploy:deploy /opt/vaultwarden
-```
-
-2. Copy the repo files to `/opt/vaultwarden`.
+1. Fetch the repo. For a fresh install, clone it into `/opt/vaultwarden`.
 
 ```bash
-rsync -a --exclude .env --exclude data/ --exclude .git ./ deploy@VPS_IP:/opt/vaultwarden/
+sudo install -d -o kertia -g kertia /opt/vaultwarden
+git clone https://github.com/taufikalgi/vault.git /opt/vaultwarden
 ```
 
-Run this from the repo on your laptop. Do not copy a local `.env`, `data/` directory, or Git history to the server.
-
-3. Create the config file.
+For an existing install, fetch the current commit and update the tracked files. This leaves `.env` and `data/` untouched.
 
 ```bash
 cd /opt/vaultwarden
-cp .env.example .env
+git fetch origin main
+git checkout origin/main -- docker-compose.yml .env.example vaultwarden.conf backup.sh README.md
 ```
 
-4. Create the data directory owned by UID 1000 before the first start.
+2. Create the data directory owned by UID 1000 before the first start. If you are migrating data, fix ownership instead.
 
 ```bash
 sudo install -d -o 1000 -g 1000 /opt/vaultwarden/data
 ```
 
-If you are migrating an existing install, fix ownership instead.
+3. Create the config file. For a fresh install, copy the example. For an existing install, keep the current `.env` and add the keys below. Do not overwrite `ADMIN_TOKEN`, `DOMAIN`, or the SMTP password.
+
+Fresh install:
 
 ```bash
-sudo chown -R 1000:1000 /opt/vaultwarden/data
+cd /opt/vaultwarden
+cp .env.example .env
+chmod 600 .env
 ```
 
-5. Generate the admin token.
+4. Generate the admin token for a fresh install. Enter a strong passphrase when prompted. For an existing install, keep the current hash. The admin page login uses the passphrase, not the hash.
 
 ```bash
 docker run --rm -it vaultwarden/server:1.37.5 /vaultwarden hash
 ```
 
-6. Edit `.env`. Set `DOMAIN`, `SIGNUPS_ALLOWED=true`, the single-quoted PHC `ADMIN_TOKEN`, `VAULTWARDEN_PORT=8080`, `IP_HEADER=CF-Connecting-IP`, and the SMTP values.
+5. Edit `.env` and set these values. The comments in `.env.example` explain each one.
+
+```env
+DOMAIN=https://vault.example.com
+VAULTWARDEN_PORT=8222
+ADMIN_TOKEN='<paste the argon2 PHC string>'
+SIGNUPS_ALLOWED=false
+INVITATIONS_ALLOWED=true
+SHOW_PASSWORD_HINT=false
+
+SMTP_HOST=mail.kiwten.com
+SMTP_PORT=587
+SMTP_SECURITY=starttls
+SMTP_FROM=no-reply@your-domain
+SMTP_FROM_NAME=Vaultwarden
+SMTP_USERNAME=<mailbox login>
+SMTP_PASSWORD='<mailbox password>'
+```
+
+Keep `SIGNUPS_ALLOWED=false`. The first account is an invite, not a signup. Leave `IP_HEADER` commented for nginx. Port 587 uses `starttls`. Port 465 uses `force_tls`. Single-quote the SMTP password if it contains `$`, `#`, or spaces.
 
 ```bash
 chmod 600 .env
 ```
 
-7. Start the container.
+## 4. Start and verify on loopback
 
 ```bash
+cd /opt/vaultwarden
+docker compose up -d
+docker compose ps
+docker inspect vaultwarden --format 'user={{.Config.User}} image={{.Config.Image}} status={{.State.Status}}'
+curl -fsS http://127.0.0.1:8222/alive
+```
+
+The container runs as `1000:1000`. A 200 from `/alive` confirms it is up. If it fails, run `docker logs vaultwarden`.
+
+## 5. Create the Cloudflare Origin CA certificate
+
+1. Open **SSL/TLS > Origin Server > Create Certificate**.
+2. Use the exact hostname or a wildcard that covers it. Choose RSA 2048 and 15 years.
+3. Copy the certificate and private key. Install them on the VPS. Do not paste them into chat.
+
+```bash
+sudo install -d -m 700 /etc/ssl/cloudflare
+sudo nano /etc/ssl/cloudflare/vaultwarden.pem
+sudo nano /etc/ssl/cloudflare/vaultwarden.key
+sudo chmod 644 /etc/ssl/cloudflare/vaultwarden.pem
+sudo chmod 600 /etc/ssl/cloudflare/vaultwarden.key
+```
+
+The Origin CA certificate is trusted by Cloudflare, not browsers. Direct browser access to the origin shows an untrusted certificate. The vhost allowlist blocks direct access anyway.
+
+## 6. Configure nginx
+
+1. Generate the Cloudflare IP allowlist. The vault vhost includes this file at server level.
+
+```bash
+{
+  curl -fsS https://www.cloudflare.com/ips-v4 | sed 's/^/allow /; s/$/;/'
+  curl -fsS https://www.cloudflare.com/ips-v6 | sed 's/^/allow /; s/$/;/'
+  echo 'deny all;'
+} | sudo tee /etc/nginx/cloudflare-ips.conf >/dev/null
+sudo chmod 644 /etc/nginx/cloudflare-ips.conf
+```
+
+2. Install the vhost from the repo. Replace `vault.example.com` with your hostname. Check that `proxy_pass` uses the same port as `.env`.
+
+```bash
+sudo cp /opt/vaultwarden/vaultwarden.conf /etc/nginx/sites-available/vaultwarden.conf
+sudo sed -i 's/vault.example.com/vault.your-domain/g' /etc/nginx/sites-available/vaultwarden.conf
+sudo ln -sfn /etc/nginx/sites-available/vaultwarden.conf /etc/nginx/sites-enabled/vaultwarden.conf
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+Do not reload if `nginx -t` fails. The vhost allows only Cloudflare IPs for the vault host, so other sites on the same nginx stay reachable. Direct access to the vault hostname from a non-Cloudflare IP returns 403.
+
+If nginx rejects `http2 on;`, use `listen 443 ssl http2;` instead. Ubuntu 26.04 supports `http2 on;`.
+
+## 7. Configure Cloudflare
+
+1. **SSL/TLS > Overview**: Full (strict).
+2. **SSL/TLS > Edge Certificates**: Always Use HTTPS on, Minimum TLS Version 1.2. HSTS is optional.
+3. **Network**: WebSockets on.
+4. **Speed > Settings > Content Optimization**: Rocket Loader off.
+5. **Security > Settings**, filter Bot traffic: Bot Fight Mode off.
+6. **Security > Settings**, filter DDoS attacks: Browser Integrity Check off.
+7. **Caching > Cache Rules**: create a rule for the vault hostname with **Bypass cache**.
+8. **Zero Trust > Access controls > Applications**: do not protect the whole hostname. Optionally protect `/admin*` only.
+9. **DNS**: keep the orange A record pointed at the VPS.
+
+Cloudflare Access requires an interactive identity-provider login. Mobile and desktop clients cannot complete it. Never put Access on the whole hostname.
+
+The upload cap is 100 MB on Free and Pro. The origin nginx limit is 100M to match.
+
+## 8. Configure SMTP and invite the first user
+
+1. Fill the `SMTP_*` values in `.env`. Keep 587 and `starttls` unless the provider requires 465 and `force_tls`.
+2. Recreate the container so it reads the new values.
+
+```bash
+cd /opt/vaultwarden
 docker compose up -d
 ```
 
-8. Check the health endpoint. A 200 confirms the container is up.
+3. Open `https://vault.example.com/admin` and enter the plaintext admin passphrase, not the `$argon2...` hash.
+4. Use the SMTP test on the admin page.
+5. Open **Users > Invite User** and invite the first user. The user receives an email, sets their master password, and registers.
+6. If a user was created through the public signup page, delete it from **Users** and invite it again.
+7. For a shared vault, create an organization and invite members. `INVITATIONS_ALLOWED=true` covers those invitations.
 
-```bash
-curl -fsS http://127.0.0.1:8080/alive
-```
-
-The container runs as UID 1000. If the data directory is owned by root, the container cannot write and startup fails.
-
-Vaultwarden 1.37.5 allows 20 MB JSON and 525 MB file and data-form uploads. The old 10 MB figure is out of date.
-
-## 4. Install cloudflared
-
-Cloudflare rolled its package signing key in 2025, so old instructions with the previous key fail. Use the current repo.
-
-```bash
-sudo install -m 0755 -d /usr/share/keyrings
-sudo curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg
-sudo chmod a+r /usr/share/keyrings/cloudflare-main.gpg
-
-echo "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main" | sudo tee /etc/apt/sources.list.d/cloudflared.list
-sudo apt update
-sudo apt install -y cloudflared
-```
-
-Create the tunnel in the dashboard first, then install the service with its token.
-
-```bash
-sudo cloudflared service install <TUNNEL_TOKEN>
-sudo systemctl status cloudflared
-sudo journalctl -u cloudflared -f
-```
-
-## 5. Publish the tunnel route
-
-1. Open **Networking > Tunnels**. This replaced the older Zero Trust > Networks > Tunnels path.
-2. Click **Create Tunnel**.
-3. Name the tunnel, pick the environment, copy the install command, wait for **Healthy**, then click Continue.
-4. Go to **Routes > Add route > Published application**.
-5. Fill in subdomain `vault`, your domain, leave the path empty, set the service URL to `http://127.0.0.1:8080`, then click Add route.
-6. Delete an existing `vault` A or AAAA record first if present. Cloudflare creates a proxied CNAME automatically.
-
-`dig +short vault.example.com` returns Cloudflare IPs, not the VPS IP. That is expected.
-
-```bash
-curl -I https://vault.example.com
-curl -fsS https://vault.example.com/alive
-```
-
-## 6. Configure the Cloudflare zone
-
-1. **SSL/TLS > Overview**. Leave **Automatic SSL/TLS (recommended)**. If the zone is on Custom, choose **Full (strict)**. Do not choose Flexible for a non-tunnel origin. The tunnel encrypts the Cloudflare-to-origin hop, and the zone mode does not change the local HTTP service.
-2. **SSL/TLS > Edge Certificates**. Turn on Always Use HTTPS and set Minimum TLS Version to 1.2. HSTS is optional. Start with a one-month max-age and no preload.
-3. **Network**. Turn on WebSockets.
-4. **Speed > Settings > Content Optimization**. Turn off Rocket Loader.
-5. **Security > Settings**, filter **Bot traffic**. Turn off Bot Fight Mode. Cloudflare says it may challenge API or mobile app traffic and cannot be bypassed with WAF rules.
-6. **Security > Settings**, filter **DDoS attacks**. Turn off Browser Integrity Check. It challenges non-standard user agents.
-7. **Caching > Cache Rules**. Create a rule for hostname `vault.example.com` with **Bypass cache**.
-8. **Zero Trust > Access controls > Applications**. Do not protect the whole hostname. Optionally protect `vault.example.com/admin*` only.
-
-Cloudflare Access requires an interactive identity-provider login. Mobile and desktop clients cannot complete it.
-
-## 7. Create the first account
-
-1. Open `https://vault.example.com`, register, save the recovery code, and enable TOTP or a passkey.
-2. Set `SIGNUPS_ALLOWED=false`, then run `docker compose up -d`. `restart` does not apply a changed `.env`.
-3. Open `https://vault.example.com/admin` with the passphrase used to generate the PHC token.
-4. Add the server to the mobile app and test login and sync.
-
-## 8. Configure SMTP
-
-1. Fill the `SMTP_*` values in `.env`. Keep 587 and `starttls` unless the provider requires 465 and `force_tls`. Quote `SMTP_PASSWORD` if it contains `$`, `#`, or spaces.
-2. Recreate the container and send a test from the admin page.
-
-```bash
-docker compose up -d
-```
-
-Cloudflare does not proxy SMTP. Provider blocks on 587 are possible.
+Do not set `SIGNUPS_ALLOWED=true` at any point. The admin invite works with signups disabled.
 
 ## 9. Back up and test a restore
 
-1. Install the backup tools on the host.
+1. Install the backup tools on the VPS.
 
 ```bash
 sudo apt install -y restic sqlite3 openssh-client
 ```
 
-2. Create a root SSH key and an SSH config alias for the backup host.
+2. Create a root SSH key and an SSH config alias for the backup host. The Oracle VPS is one option. Replace `backup.example.com` and the user with your values.
 
 ```bash
 sudo install -d -m 700 /root/.ssh
@@ -278,15 +308,13 @@ EOF
 sudo chmod 600 /root/.ssh/config
 ```
 
-Copy `/root/.ssh/vaultbackup.pub` to the backup host's `authorized_keys`.
-
-Connect once as root so SSH records the host key. Without this, the first cron run fails on host key verification.
+Copy `/root/.ssh/vaultbackup.pub` to the backup host's `authorized_keys`. Connect once as root so SSH records the host key. Without this, the first cron run fails on host key verification.
 
 ```bash
 sudo ssh vaultbackup-remote true
 ```
 
-3. Create the restic password file.
+3. Create the restic password file. Store a copy off the VPS. Without it the backups are unrecoverable.
 
 ```bash
 openssl rand -base64 32 | sudo tee /root/.restic-vaultwarden.pass
@@ -317,9 +345,10 @@ sudo RESTIC_REPOSITORY=sftp:vaultbackup-remote:/home/vaultbackup/restic \
 15 3 * * * /opt/vaultwarden/backup.sh >> /var/log/vaultwarden-backup.log 2>&1
 ```
 
-7. Test a restore. Stop Vaultwarden, restore a snapshot, copy the data back, use the staged database as `data/db.sqlite3`, remove any stale `db.sqlite3-wal`, then start Vaultwarden.
+7. Test a restore. Stop Vaultwarden, restore a snapshot, copy the data back, use the staged database as `data/db.sqlite3`, remove stale SQLite sidecars, then start Vaultwarden.
 
 ```bash
+cd /opt/vaultwarden
 docker compose stop vaultwarden
 sudo mv /opt/vaultwarden/data /opt/vaultwarden/data.bak
 sudo install -d -o 1000 -g 1000 /opt/vaultwarden/data
@@ -335,7 +364,7 @@ docker compose start vaultwarden
 
 The official guide warns that stale `db.sqlite3-wal` or `db.sqlite3-shm` files can corrupt the database.
 
-The restic password must be stored off the VPS. Without it the backups are unrecoverable. Run a monthly `restic check --read-data-subset=5%` to verify the data itself.
+Run a monthly `restic check --read-data-subset=5%` to verify the data itself.
 
 ## 10. Update Vaultwarden
 
@@ -352,112 +381,65 @@ Do not use `latest` in production. Do not add Watchtower. A pinned tag does not 
 
 ## 11. Verify
 
-1. `sudo ss -tlnp` shows 22 and `127.0.0.1:8080`, not 80 or 443.
-2. `systemctl is-active cloudflared` reports active.
+1. `sudo ss -tlnp` shows 22, 80, 443, and `127.0.0.1:8222`. It does not show 8222 on a public interface.
+2. `systemctl is-active nginx` reports active.
 3. `curl -sS -D - -o /dev/null https://vault.example.com` shows 200 and a `cf-ray` header.
 4. `curl -fsS https://vault.example.com/alive` returns 200.
 5. Browser devtools shows a 101 WebSocket on `/notifications/hub`.
-6. Two browsers sync live.
-7. Mobile login and sync work.
-8. Admin login works.
-9. The SMTP test from the admin page arrives.
-10. Attachment upload and download work.
+6. The admin login works with the plaintext passphrase.
+7. The SMTP test from the admin page arrives.
+8. The first invited user registers from the email link and can log in.
+9. The web vault does not show a create-account link.
+10. Attachment upload and download work within the 100 MB cap.
 11. `restic snapshots` shows a recent snapshot.
-12. The tunnel shows **Healthy**.
+12. Direct HTTPS access to the origin IP with the vault Host header returns 403.
 
-## Alternative: nginx with Cloudflare Origin CA
+## Alternative: Cloudflare Tunnel
 
-Use this path when you terminate TLS on the VPS with an Origin CA certificate. Keep the origin behind Cloudflare.
-
-```nginx
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      "";
-}
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name vault.example.com;
-    return 301 https://$host$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
-    server_name vault.example.com;
-
-    ssl_certificate     /etc/ssl/cloudflare/vault.example.com.pem;
-    ssl_certificate_key /etc/ssl/cloudflare/vault.example.com.key;
-
-    client_max_body_size 525M;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $http_cf_connecting_ip;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-        proxy_read_timeout 300s;
-    }
-}
-```
-
-1. Create an Origin CA certificate in **SSL/TLS > Origin Server**. Choose the hostname and validity, then save the PEM cert and key.
-2. Set **Custom SSL/TLS > Full (strict)**.
-3. Restrict 443 to Cloudflare IPs from https://www.cloudflare.com/ips/.
-4. Remove `IP_HEADER=CF-Connecting-IP` from `.env` for this path so Vaultwarden uses the default `X-Real-IP` set by nginx.
-
-Origin CA certificates are trusted by Cloudflare, not browsers.
+Use this when inbound 443 cannot be opened. Install `cloudflared`, create a tunnel, and route the public hostname to `http://127.0.0.1:8222`. Set `IP_HEADER=CF-Connecting-IP` in `.env`, remove the nginx vhost, and reload nginx. The 100 MB Cloudflare cap still applies.
 
 ## Alternative: DNS-only with Let's Encrypt
 
-Use this path for large Sends or attachments, because there is no 100 MB Cloudflare proxy cap. The origin IP is public.
-
-1. Grey-cloud the DNS record.
-2. Use certbot with the nginx plugin for `vault.example.com`.
-3. Serve 443 with the Let's Encrypt cert, set `client_max_body_size 525M`, and set `X-Real-IP $remote_addr`.
-4. Remove `IP_HEADER=CF-Connecting-IP` from `.env` so Vaultwarden uses the `X-Real-IP` set by nginx.
-5. Keep 80 open for HTTP-01 renewal.
+Use this only when you need uploads up to 525 MB. Set the DNS record to grey cloud, install nginx and certbot, and issue a Let's Encrypt certificate for the hostname. Set `client_max_body_size 525M` and `X-Real-IP $remote_addr` in the vhost. Remove the Cloudflare IP allowlist, because clients no longer arrive through Cloudflare. The origin IP is public.
 
 ## Troubleshooting
 
-- **502 or 1033**. cloudflared cannot reach the origin. Check `curl http://127.0.0.1:8080/alive`, `sudo systemctl status cloudflared`, and `sudo journalctl -u cloudflared`.
-- **413**. Cloudflare upload cap. Use smaller files or switch to DNS-only.
+- **521 or 522**. Cloudflare cannot reach the origin. Check `curl http://127.0.0.1:8222/alive`, `sudo ss -tlnp | grep ':443'`, `sudo ufw status`, and `sudo nginx -T`.
+- **526**. The Origin CA certificate is invalid for the hostname or Full (strict) cannot trust it. Check the certificate paths and `server_name`.
+- **403 on the vault hostname**. The Cloudflare IP allowlist blocked the request. Refresh `/etc/nginx/cloudflare-ips.conf` and reload nginx.
+- **413**. The 100 MB Cloudflare cap. Use smaller files or switch to DNS-only.
 - **Blank web vault**. Rocket Loader, cache, or CSP. Turn Rocket Loader off, bypass cache, and hard refresh.
 - **Mobile login fails**. Bot Fight Mode, Browser Integrity Check, Access, or Under Attack Mode. Turn them off.
 - **WebSocket not 101**. Network > WebSockets is off, or nginx is missing the Upgrade and Connection headers.
-- **"Too many requests"**. Wrong client IP. Set `IP_HEADER=CF-Connecting-IP` for Tunnel, or set nginx `X-Real-IP` from `CF-Connecting-IP`.
+- **"Too many requests"**. Wrong client IP. Leave `IP_HEADER` commented for nginx and set `X-Real-IP` from `CF-Connecting-IP`.
 - **Admin token warning**. Plaintext token, or a quoted PHC string done wrong. Regenerate and single-quote it.
-- **Container cannot write data**. The data directory is not owned by 1000. Run `sudo chown -R 1000:1000 data`.
-- **HSTS lockout**. Lower max-age to 0 before removing HTTPS.
+- **Admin invite not sent**. SMTP is missing or wrong. Check the port and security pair, the password quoting, and the provider block.
+- **Signup link still visible**. `SIGNUPS_ALLOWED` is true. Set it false and run `docker compose up -d`.
+- **Container cannot write data**. The data directory is not owned by 1000. Run `sudo chown -R 1000:1000 /opt/vaultwarden/data`.
 - **Backup fails**. Missing `sqlite3`, `restic`, the SSH alias, or the password file.
 
 ## Security notes
 
 - Keep the loopback port binding. Do not change it to `0.0.0.0`.
 - Docker published ports can bypass UFW. The loopback binding is what prevents exposure.
-- Use Cloudflare Tunnel and keep the origin port closed.
+- Keep the per-server Cloudflare IP allowlist. It blocks direct origin access.
 - Do not expose the admin page without the token.
+- Keep signups disabled and invite users from the admin page.
 - Use 2FA, a strong master password, and a tested backup.
 - Keep `.env` mode 600 and out of Git.
+- Keep the Origin CA private key mode 600.
 
 ## Sources
 
 - Vaultwarden 1.37.5 release: https://github.com/dani-garcia/vaultwarden/releases/tag/1.37.5
 - Vaultwarden `.env.template`: https://github.com/dani-garcia/vaultwarden/blob/main/.env.template
 - Vaultwarden limits: https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/main.rs#L575-L578
+- Admin page: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-admin-page
 - Proxy examples: https://github.com/dani-garcia/vaultwarden/wiki/Proxy-examples
 - Hardening guide: https://github.com/dani-garcia/vaultwarden/wiki/Hardening-Guide
-- Admin page: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-admin-page
 - Backup: https://github.com/dani-garcia/vaultwarden/wiki/Backing-up-your-vault
 - WebSockets: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-WebSocket-notifications
 - Cloudflare Tunnel get started: https://developers.cloudflare.com/tunnel/get-started/
-- Tunnel HTTPS origins: https://developers.cloudflare.com/tunnel/troubleshooting/https-origins/
 - Cloudflare HTTP headers: https://developers.cloudflare.com/fundamentals/reference/http-headers/
 - Cloudflare 413: https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-413/
 - Cloudflare SSL/TLS modes: https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/
